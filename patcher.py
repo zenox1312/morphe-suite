@@ -53,9 +53,10 @@ class RegistryRow:
 @dataclass
 class PatchConfig:
     app: str = ""
+    mpp: str = ""
     flags: str = ""
 
-VERSION = "1.5.6-dev.1"
+VERSION = "1.5.6-dev.2"
 HOME = Path.home()
 _env_root = os.environ.get("MORPHE_ROOT")
 ROOT = Path(_env_root).resolve() if _env_root else Path(__file__).resolve().parent
@@ -313,21 +314,26 @@ def config_path(app):
     return CONFIG_DIR / ("%s.json" % app.lower())
 
 
-def config_save(app, flags):
+def config_save(app, flags, mpp=""):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    cfg = PatchConfig(app=app, flags=" ".join(flags))
+    cfg = PatchConfig(app=app, mpp=mpp, flags=" ".join(flags))
     with open(config_path(app), "w", encoding="utf-8") as f:
         json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
-    print("Configurazione salvata: %s -> %s" % (app, cfg.flags))
+    print("Configurazione salvata: %s%s -> %s" % (app, f" [{mpp}]" if mpp else "", cfg.flags))
 
 
 def config_load(app):
+    flags, _ = config_load_full(app)
+    return flags
+
+
+def config_load_full(app):
     p = config_path(app)
     if not p.is_file():
-        return ""
+        return "", ""
     with open(p, encoding="utf-8") as f:
         data = json.load(f)
-    return data.get("flags", "")
+    return data.get("flags", ""), data.get("mpp", "")
 
 
 def config_delete(app):
@@ -351,9 +357,139 @@ def config_list():
     for f in files:
         try:
             data = json.loads(f.read_text(encoding="utf-8"))
-            print("%-15s -> %s" % (data.get("app", f.stem), data.get("flags", "")))
+            app_name = data.get("app", f.stem)
+            mpp_name = data.get("mpp", "")
+            flags = data.get("flags", "")
+            mpp_str = f" [{mpp_name}]" if mpp_name else ""
+            print("%-15s%s -> %s" % (app_name, mpp_str, flags))
         except Exception:
             print("%-15s -> (read error)" % f.stem)
+
+
+def find_app_mpps(app):
+    q = app.lower().strip()
+    pkgs = []
+    if q in APP_ALIASES:
+        for item in APP_ALIASES[q]:
+            if "." in item and item not in pkgs:
+                pkgs.append(item)
+    row = reg_find_any(app)
+    if row and row["pkg"] and row["pkg"] not in pkgs:
+        pkgs.append(row["pkg"])
+    
+    fuzzy = cache_fuzzy(app)
+    for name, cnt, hits in fuzzy:
+        for h in hits:
+            if h not in pkgs:
+                pkgs.append(h)
+    
+    mpp_candidates = []
+    mpp_files = sorted(glob.glob(str(MPPDIR / "*.mpp")))
+    for m in mpp_files:
+        base = os.path.basename(m)
+        patches = mpp_patches(m)
+        for p in patches:
+            for pk in p.get("pkgs", []):
+                if not pkgs or pk in pkgs or q in pk.lower() or q in p["name"].lower():
+                    pkg_patches = mpp_patches(m, pk)
+                    if pkg_patches:
+                        existing = next((c for c in mpp_candidates if c[0] == base and c[1] == pk), None)
+                        if not existing:
+                            mpp_candidates.append((base, pk, len(pkg_patches), pkg_patches))
+    if not mpp_candidates:
+        for m in mpp_files:
+            base = os.path.basename(m)
+            patches = [p for p in mpp_patches(m) if q in p["name"].lower() or any(q in pk.lower() for pk in p.get("pkgs", []))]
+            if patches:
+                pk = patches[0]["pkgs"] if patches[0]["pkgs"] else ["unknown"]
+                mpp_candidates.append((base, pk[0] if isinstance(pk, list) else pk, len(patches), patches))
+    return mpp_candidates
+
+
+def interactive_config(app):
+    os.chdir(ROOT)
+    if not mpp_jar():
+        die("Morphe JAR not found.")
+    cache_update(quiet=True)
+    mpps = find_app_mpps(app)
+    if not mpps:
+        print("No patch modules found for '%s'." % app)
+        return 1
+    
+    mpp_map = {}
+    for base, pk, cnt, patches in mpps:
+        if base not in mpp_map:
+            mpp_map[base] = {"cnt": cnt, "pkgs": [pk], "patches": patches}
+        else:
+            mpp_map[base]["cnt"] = max(mpp_map[base]["cnt"], cnt)
+            if pk not in mpp_map[base]["pkgs"]:
+                mpp_map[base]["pkgs"].append(pk)
+    
+    sorted_mpps = sorted(mpp_map.items(), key=lambda x: x[1]["cnt"], reverse=True)
+    
+    if len(sorted_mpps) == 1:
+        selected_mpp = sorted_mpps[0]
+        selected_pkg = sorted_mpps[0]["pkgs"]
+        print(c_cyan("🧩 Patcher selezionato: ") + c_bold(selected_mpp) + f" ({sorted_mpps[0]['cnt']} patch)")
+    else:
+        print("Trovati più moduli patch per '%s':" % app)
+        for i, (base, info) in enumerate(sorted_mpps, 1):
+            print("  %d) %s (%d patch, package: %s)" % (i, base, info["cnt"], ", ".join(info["pkgs"])))
+        try:
+            sc = input("Scegli il patcher [1-%d] (Invio = 1 con più patch): " % len(sorted_mpps)).strip()
+            if not sc:
+                sc = "1"
+            idx = int(sc) - 1
+            if not 0 <= idx < len(sorted_mpps):
+                idx = 0
+            selected_mpp = sorted_mpps[idx]
+            selected_pkg = sorted_mpps[idx]["pkgs"]
+        except Exception:
+            selected_mpp = sorted_mpps[0]
+            selected_pkg = sorted_mpps[0]["pkgs"]
+    
+    mpp_path = str(MPPDIR / selected_mpp)
+    patches = mpp_patches(mpp_path, selected_pkg)
+    if not patches:
+        patches = mpp_patches(mpp_path)
+    
+    print("\nConfigurazione per '%s' usando il patcher: %s (package: %s)" % (app, selected_mpp, selected_pkg))
+    print("Modalità configurazione patch:")
+    print("  1) Seleziona patch da disattivare (-d) [Mostra index]")
+    print("  2) Seleziona patch da attivare (-e) [Mostra index]")
+    print("  3) Inserisci flag manuali a stringa")
+    try:
+        mode = input("Scegli [1-3] (Invio = 1): ").strip()
+    except Exception:
+        mode = "1"
+    
+    flags = []
+    if mode == "2":
+        want_on = True
+        flag_type = "-e"
+        pool = [p["name"] for p in patches if p["enabled"] == want_on]
+        label = "ATTIVE"
+    else:
+        want_on = False
+        flag_type = "-d"
+        pool = [p["name"] for p in patches if p["enabled"] == want_on]
+        label = "DISATTIVATE"
+    
+    if mode in ("", "1", "2"):
+        if not pool:
+            print("Nessuna patch %s trovata." % label)
+        else:
+            print("=== Patch %s per %s in %s ===" % (label, selected_pkg, selected_mpp))
+            picked = _choose(pool, "Numeri (es. 1,3), keyword, o Invio per terminare: ")
+            for n in picked:
+                flags.extend([flag_type, n])
+    else:
+        raw = input("Inserisci flags (es. -d 'Patch1' -e 'Patch2'): ").strip()
+        if raw:
+            flags = shlex.split(raw)
+    
+    config_save(app, flags, mpp=selected_mpp)
+    return 0
 
 
 HISTORY_DIR = ROOT / ".morphe" / "history"
@@ -1351,31 +1487,48 @@ def cmd_history(argv):
 
 @command("config", "Save/load patch configurations for app")
 def cmd_config(argv):
-    if not argv or argv[0] not in ("save", "load", "list", "delete"):
-        print("Usage: config save <app> [flag...]")
-        print("       config load <app>")
-        print("       config list")
-        print("       config delete <app>")
-        return 1
+    if not argv:
+        config_list()
+        return 0
     sub = argv[0]
     if sub == "list":
         config_list()
         return 0
-    if len(argv) < 2:
-        print("Usage: config %s <app> [flag...]" % sub)
-        return 1
-    app = argv[1]
-    if sub == "save":
-        config_save(app, argv[2:])
     elif sub == "load":
-        flags = config_load(app)
+        if len(argv) < 2:
+            print("Usage: config load <app>")
+            return 1
+        app = resolve_app_arg(argv[1])
+        flags, mpp = config_load_full(app)
         if flags:
-            print("%s -> %s" % (app, flags))
+            print("%s%s -> %s" % (app, f" [{mpp}]" if mpp else "", flags))
         else:
             print("No configuration found for '%s'." % app)
+        return 0
     elif sub == "delete":
+        if len(argv) < 2:
+            print("Usage: config delete <app>")
+            return 1
+        app = resolve_app_arg(argv[1])
         config_delete(app)
-    return 0
+        return 0
+    elif sub == "save":
+        if len(argv) < 2:
+            print("Usage: config save <app> [flag...]")
+            return 1
+        app = resolve_app_arg(argv[1])
+        if len(argv) > 2:
+            mpps = find_app_mpps(app)
+            selected_mpps = list({m[0] for m in mpps})
+            mpp = selected_mpps[0] if len(selected_mpps) == 1 else ""
+            config_save(app, argv[2:], mpp=mpp)
+        else:
+            interactive_config(app)
+        return 0
+    else:
+        app = resolve_app_arg(argv[0])
+        interactive_config(app)
+        return 0
 
 
 def _process_repo(repo, src):
@@ -2150,9 +2303,9 @@ def cmd_patch(argv):
     row = reg_find_any(app)
     if row:
         app = row["app"]
-    cfg = config_load(app)
-    if cfg and "--no-config" not in argv[1:]:
-        argv = argv[:1] + shlex.split(cfg) + argv[1:]
+    cfg_flags, cfg_mpp = config_load_full(app)
+    if cfg_flags and "--no-config" not in argv[1:]:
+        argv = argv[:1] + shlex.split(cfg_flags) + argv[1:]
     entries, others = split_patch_args(argv[1:])
     dry = "--dry-run" in others
     others = [t for t in others if t != "--dry-run"]
@@ -2184,12 +2337,15 @@ def cmd_patch(argv):
                 cands.append((os.path.basename(m), n))
     if not cands:
         die("No patches found for %s" % pkg)
+    if cfg_mpp:
+        cands = sorted(cands, key=lambda x: 0 if x[0] == cfg_mpp else 1)
     if len(cands) == 1:
         mpp = str(MPPDIR / cands[0][0])
     else:
         print("Found multiple patch packages:")
         for i, (nm, cnt) in enumerate(cands, 1):
-            print("  %d) %s (%d patches)" % (i, nm, cnt))
+            marker = " [preferito da config]" if cfg_mpp and nm == cfg_mpp else ""
+            print("  %d) %s (%d patches)%s" % (i, nm, cnt, marker))
         try:
             prompt_str = "Choose number [1-%d] (Enter = 1): " % len(cands)
             sc = get_single_key(prompt_str).strip()
