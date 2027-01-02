@@ -1485,52 +1485,6 @@ def cmd_history(argv):
     return 0
 
 
-@command("config", "Save/load patch configurations for app")
-def cmd_config(argv):
-    if not argv:
-        config_list()
-        return 0
-    sub = argv[0]
-    if sub == "list":
-        config_list()
-        return 0
-    elif sub == "load":
-        if len(argv) < 2:
-            print("Usage: config load <app>")
-            return 1
-        app = resolve_app_arg(argv[1])
-        flags, mpp = config_load_full(app)
-        if flags:
-            print("%s%s -> %s" % (app, f" [{mpp}]" if mpp else "", flags))
-        else:
-            print("No configuration found for '%s'." % app)
-        return 0
-    elif sub == "delete":
-        if len(argv) < 2:
-            print("Usage: config delete <app>")
-            return 1
-        app = resolve_app_arg(argv[1])
-        config_delete(app)
-        return 0
-    elif sub == "save":
-        if len(argv) < 2:
-            print("Usage: config save <app> [flag...]")
-            return 1
-        app = resolve_app_arg(argv[1])
-        if len(argv) > 2:
-            mpps = find_app_mpps(app)
-            selected_mpps = list({m[0] for m in mpps})
-            mpp = selected_mpps[0] if len(selected_mpps) == 1 else ""
-            config_save(app, argv[2:], mpp=mpp)
-        else:
-            interactive_config(app)
-        return 0
-    else:
-        app = resolve_app_arg(argv[0])
-        interactive_config(app)
-        return 0
-
-
 def _process_repo(repo, src):
     try:
         url = gh_asset_url(repo, ".mpp")
@@ -2358,6 +2312,20 @@ def cmd_patch(argv):
         mpp = str(MPPDIR / cands[int(sc) - 1][0])
     mpp_name = os.path.basename(mpp)
     print(c_cyan("🧩 Using patch module: ") + c_bold(mpp_name))
+    
+    # Se l'utente ha passato flag nel comando (es. -d / -e), chiediamo se vuole salvarli come configurazione predefinita per i prossimi avvii
+    user_flags = argv[1:]
+    if user_flags:
+        # Filtriamo via --dry-run o flag di servizio se necessario
+        actual_flags = [t for t in user_flags if t != "--dry-run"]
+        if actual_flags:
+            print()
+            try:
+                ans = ask("Salvare questi flag (%s) come configurazione predefinita per '%s'? [y/N]: " % (" ".join(actual_flags), app), default_yes=False)
+            except Exception:
+                ans = False
+            if ans:
+                config_save(app, actual_flags, mpp=mpp_name)
     resolved = resolve_entries(mpp, pkg, entries)
     if resolved is None:
         print(c_err("❌ Patch selection failed: aborting BEFORE patching (APK and backup intact)."))
